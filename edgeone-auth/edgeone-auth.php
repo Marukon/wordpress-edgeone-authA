@@ -3,7 +3,7 @@
  * Plugin Name: EdgeOne Gutenberg Authentication (Universal)
  * Description: EdgeOne 鉴权 (方式A) + 强制尺寸控制。同时支持图片和视频区块，通过 Style 强制生效。
  * Version: 1.5
- * Author: Assistant
+ * Author: Marukon
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
