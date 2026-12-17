@@ -148,6 +148,11 @@
                 };
                 el.addEventListener('loadedmetadata', seekOnce);
             }
+            if (el._eoAutoResume && typeof el.play === 'function') {
+                el._eoAutoResume = false;
+                var rp = el.play();
+                if (rp && typeof rp.catch === 'function') rp.catch(function() {});
+            }
         }
 
         el.setAttribute('data-eo-ready', '1');
@@ -226,7 +231,8 @@
         });
     }
 
-    function refreshAll() {
+    function refreshAll(forceRefresh) {
+        var useForce = (typeof forceRefresh === 'boolean') ? forceRefresh : !!cfg.forceInitial;
         var rawNodes = document.querySelectorAll('img[data-eo-src], img[data-eo-srcset], video[data-eo-src], video[data-eo-poster], video');
         var nodes = [];
         for (var f = 0; f < rawNodes.length; f++) {
@@ -239,7 +245,12 @@
         var eager = [];
         for (var i = 0; i < nodes.length; i++) {
             var el = nodes[i];
-            if (el.getAttribute('data-eo-ready') === '1') continue;
+            if (!useForce && el.getAttribute('data-eo-ready') === '1') continue;
+            if (el.tagName === 'IMG' && !el._eoFailed && el.getAttribute('src') && el.complete && el.naturalWidth > 0) {
+                el.setAttribute('data-eo-ready', '1');
+                bindElementEvents(el);
+                continue;
+            }
             bindElementEvents(el);
             if (el.tagName === 'IMG' && el.getAttribute('loading') === 'lazy' && typeof window.IntersectionObserver === 'function') {
                 if (!observer) {
@@ -252,7 +263,7 @@
                             }
                         }
                         if (visible.length) {
-                            signElements(visible, false);
+                            signElements(visible, useForce);
                         }
                     }, { rootMargin: '600px 0px' });
                 }
@@ -263,12 +274,12 @@
         }
 
         if (eager.length) {
-            signElements(eager, false);
+            signElements(eager, useForce);
         }
     }
 
     window.edgeoneAuthRefresh = refreshAll;
-    refreshAll();
-    document.addEventListener('pjax:complete', refreshAll, false);
-    document.addEventListener('instantclick:change', refreshAll, false);
+    refreshAll(!!cfg.forceInitial);
+    document.addEventListener('pjax:complete', function() { refreshAll(false); }, false);
+    document.addEventListener('instantclick:change', function() { refreshAll(false); }, false);
 })();

@@ -87,11 +87,18 @@ function edgeone_get_settings( $refresh = false ) {
     if ( $ttl < 60 ) {
         $ttl = 900;
     }
+    $mode = (string) get_option( 'edgeone_auth_mode', 'hybrid' );
+    if ( $mode !== 'hybrid' && $mode !== 'client' ) {
+        $mode = 'hybrid';
+    }
+    $home_server_sign = get_option( 'edgeone_home_server_sign', '1' ) === '1' ? '1' : '0';
     $cached = array(
-        'secret'          => (string) get_option( 'edgeone_secret_key', '' ),
-        'param'           => $param,
-        'ttl'             => $ttl,
-        'allowed_domains' => edgeone_parse_domains( get_option( 'edgeone_allowed_domains', '' ) ),
+        'secret'           => (string) get_option( 'edgeone_secret_key', '' ),
+        'param'            => $param,
+        'ttl'              => $ttl,
+        'allowed_domains'  => edgeone_parse_domains( get_option( 'edgeone_allowed_domains', '' ) ),
+        'mode'             => $mode,
+        'home_server_sign' => $home_server_sign,
     );
     return $cached;
 }
