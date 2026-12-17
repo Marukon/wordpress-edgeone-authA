@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: EdgeOne Gutenberg Authentication (Universal)
- * Description: EdgeOne 鉴权 (方式A) + 强制尺寸控制。同时支持图片和视频区块，通过 Style 强制生效。
- * Version: 1.5
+ * Description: EdgeOne 鉴权 (方式A) + 强制尺寸控制。同时支持图片和视频区块，兼容页面缓存插件与懒加载按需签发。
+ * Version: 1.6
  * Author: Marukon
  */
 
@@ -10,14 +10,36 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
+define( 'EDGEONE_AUTH_VERSION', '1.6' );
+
+require_once __DIR__ . '/signing.php';
+
 // =================================================================
-// 1. 后台设置 (密钥配置)
+// 1. 后台设置 (密钥与缓存兼容配置)
 // =================================================================
 
 function edgeone_register_settings() {
-    register_setting( 'edgeone_auth_options', 'edgeone_secret_key' );
+    register_setting( 'edgeone_auth_options', 'edgeone_secret_key', array(
+        'sanitize_callback' => 'sanitize_text_field',
+    ) );
+    register_setting( 'edgeone_auth_options', 'edgeone_auth_param', array(
+        'sanitize_callback' => 'sanitize_text_field',
+        'default'           => 'token',
+    ) );
+    register_setting( 'edgeone_auth_options', 'edgeone_auth_ttl', array(
+        'sanitize_callback' => 'absint',
+        'default'           => 900,
+    ) );
+    register_setting( 'edgeone_auth_options', 'edgeone_allowed_domains', array(
+        'sanitize_callback' => 'sanitize_textarea_field',
+        'default'           => '',
+    ) );
+
     add_settings_section( 'edgeone_main_section', '基础配置', null, 'edgeone-auth-settings' );
     add_settings_field( 'edgeone_secret_key', '鉴权密钥 (Secret Key)', 'edgeone_secret_key_callback', 'edgeone-auth-settings', 'edgeone_main_section' );
+    add_settings_field( 'edgeone_auth_param', '鉴权参数名称', 'edgeone_auth_param_callback', 'edgeone-auth-settings', 'edgeone_main_section' );
+    add_settings_field( 'edgeone_auth_ttl', '有效时长 (秒)', 'edgeone_auth_ttl_callback', 'edgeone-auth-settings', 'edgeone_main_section' );
+    add_settings_field( 'edgeone_allowed_domains', '鉴权域名白名单 (选填)', 'edgeone_allowed_domains_callback', 'edgeone-auth-settings', 'edgeone_main_section' );
 }
 add_action( 'admin_init', 'edgeone_register_settings' );
 
@@ -25,6 +47,30 @@ function edgeone_secret_key_callback() {
     $value = get_option( 'edgeone_secret_key', '' );
     echo '<input type="text" name="edgeone_secret_key" value="' . esc_attr( $value ) . '" class="regular-text" />';
     echo '<p class="description">请输入腾讯云 EdgeOne 鉴权配置中的主密钥。</p>';
+}
+
+function edgeone_auth_param_callback() {
+    $value = get_option( 'edgeone_auth_param', 'token' );
+    if ( $value === '' ) {
+        $value = 'token';
+    }
+    echo '<input type="text" name="edgeone_auth_param" value="' . esc_attr( $value ) . '" class="regular-text" style="width:160px;" placeholder="token" />';
+    echo '<p class="description">需与 EdgeOne 控制台“方式 A”配置的鉴权参数名称一致，默认为 <code>token</code>。</p>';
+}
+
+function edgeone_auth_ttl_callback() {
+    $value = absint( get_option( 'edgeone_auth_ttl', 900 ) );
+    if ( $value < 60 ) {
+        $value = 900;
+    }
+    echo '<input type="number" name="edgeone_auth_ttl" value="' . esc_attr( $value ) . '" min="60" step="1" style="width:110px;" />';
+    echo '<p class="description">需与 EdgeOne 控制台设置一致（默认 <code>900</code> 秒）。开启缓存兼容后，页面 HTML 不再写入临时签名，前端会在显示或播放时批量请求实时签名。</p>';
+}
+
+function edgeone_allowed_domains_callback() {
+    $value = get_option( 'edgeone_allowed_domains', '' );
+    echo '<textarea name="edgeone_allowed_domains" rows="2" cols="50" class="large-text" style="max-width:450px;" placeholder="例如: cdn.example.com, *.assets.example.com（留空则对开启了鉴权开关的区块全部签名）">' . esc_textarea( $value ) . '</textarea>';
+    echo '<p class="description">多个域名可用英文逗号、空格或换行分隔；支持通配符前缀如 <code>*.example.com</code>。</p>';
 }
 
 function edgeone_add_options_page() {
@@ -43,171 +89,153 @@ function edgeone_render_options_page() {
 // =================================================================
 
 function edgeone_enqueue_block_editor_assets() {
-    $script = <<<JS
-    (function(wp) {
-        var addFilter = wp.hooks.addFilter;
-        var el = wp.element.createElement;
-        var InspectorControls = wp.blockEditor.InspectorControls;
-        var PanelBody = wp.components.PanelBody;
-        var ToggleControl = wp.components.ToggleControl;
-        var TextControl = wp.components.TextControl;
-        var createHigherOrderComponent = wp.compose.createHigherOrderComponent;
-
-        // 1. 注册通用属性
-        function addEdgeOneAttributes(settings, name) {
-            // 目标：核心图片区块 和 核心视频区块
-            if (name === 'core/image' || name === 'core/video') {
-                if (!settings.attributes) settings.attributes = {};
-                
-                // 鉴权开关
-                settings.attributes.edgeoneAuth = { type: 'boolean', default: false };
-                
-                // 尺寸控制 (通用)
-                settings.attributes.edgeoneWidth = { type: 'string', default: '' };
-                settings.attributes.edgeoneHeight = { type: 'string', default: '' };
-            }
-            return settings;
-        }
-        addFilter('blocks.registerBlockType', 'edgeone/add-attributes', addEdgeOneAttributes);
-
-        // 2. 侧边栏控件
-        var withEdgeOneControls = createHigherOrderComponent(function(BlockEdit) {
-            return function(props) {
-                var name = props.name;
-                // 仅在图片和视频区块显示
-                if (name !== 'core/image' && name !== 'core/video') return el(BlockEdit, props);
-
-                var attributes = props.attributes;
-                var setAttributes = props.setAttributes;
-
-                return el(
-                    wp.element.Fragment, {},
-                    el(BlockEdit, props),
-                    el(InspectorControls, {}, 
-                        el(PanelBody, { title: 'EdgeOne & 尺寸设置', initialOpen: true }, 
-                            // 鉴权开关
-                            el(ToggleControl, {
-                                label: '启用 EdgeOne 鉴权',
-                                checked: attributes.edgeoneAuth || false,
-                                help: '前端自动生成签名 URL',
-                                onChange: function(val) { setAttributes({ edgeoneAuth: val }); }
-                            }),
-                            
-                            el('hr', {}),
-                            
-                            // 尺寸说明
-                            el('p', { style: {fontSize:'12px', color:'#666', marginBottom: '10px'} }, 
-                               '强制尺寸 (覆盖主题 CSS)'
-                            ),
-                            
-                            // 宽度输入
-                            el(TextControl, {
-                                label: '宽度 (Width)',
-                                value: attributes.edgeoneWidth || '',
-                                placeholder: '如: 500 或 100%',
-                                help: '自动补齐 px',
-                                onChange: function(val) { setAttributes({ edgeoneWidth: val }); }
-                            }),
-                            
-                            // 高度输入
-                            el(TextControl, {
-                                label: '高度 (Height)',
-                                value: attributes.edgeoneHeight || '',
-                                placeholder: '如: 300 或 auto',
-                                onChange: function(val) { setAttributes({ edgeoneHeight: val }); }
-                            })
-                        )
-                    )
-                );
-            };
-        }, 'withEdgeOneControls');
-
-        addFilter('editor.BlockEdit', 'edgeone/with-inspector-controls', withEdgeOneControls);
-    })(window.wp);
-JS;
-    wp_register_script('edgeone-block-script', '', ['wp-blocks', 'wp-element', 'wp-editor', 'wp-components'], '1.5', true);
-    wp_add_inline_script('edgeone-block-script', $script);
-    wp_enqueue_script('edgeone-block-script');
+    wp_enqueue_script(
+        'edgeone-block-script',
+        plugins_url( 'editor.js', __FILE__ ),
+        array( 'wp-blocks', 'wp-element', 'wp-block-editor', 'wp-components', 'wp-hooks', 'wp-compose' ),
+        EDGEONE_AUTH_VERSION,
+        true
+    );
 }
 add_action( 'enqueue_block_editor_assets', 'edgeone_enqueue_block_editor_assets' );
 
 // =================================================================
-// 3. PHP 核心逻辑 (鉴权 + 样式注入)
+// 3. 区块渲染 (尺寸注入 + 缓存安全凭据标记)
 // =================================================================
 
-function edgeone_sign_url( $url ) {
-    $key = get_option( 'edgeone_secret_key' );
-    if ( empty( $key ) || empty( $url ) ) return $url;
-
-    $p = parse_url( $url );
-    if ( ! isset( $p['path'] ) ) return $url;
-    
-    $path = $p['path'];
-    $ts = time();
-    $rand = substr( str_shuffle( '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' ), 0, 16 );
-    $uid = 0;
-    
-    $sign = md5( "$path-$ts-$rand-$uid-$key" );
-    $token = "$ts-$rand-$uid-$sign";
-    
-    $scheme = isset($p['scheme']) ? $p['scheme'] . '://' : '//';
-    $host = isset($p['host']) ? $p['host'] : '';
-    $query = isset($p['query']) ? $p['query'] : '';
-    $query = $query ? "$query&token=$token" : "token=$token";
-    
-    return "$scheme$host$path?$query";
-}
-
 function edgeone_render_filter( $content, $block ) {
-    // 检查区块类型：图片 或 视频
-    if ( $block['blockName'] !== 'core/image' && $block['blockName'] !== 'core/video' ) return $content;
-    
-    // 依赖 WP 6.2+
-    if ( ! class_exists( 'WP_HTML_Tag_Processor' ) ) return $content;
+    if ( $block['blockName'] !== 'core/image' && $block['blockName'] !== 'core/video' ) {
+        return $content;
+    }
 
-    $tags = new WP_HTML_Tag_Processor( $content );
-    // 图片找 <img>，视频找 <video>
-    $tag_name = ($block['blockName'] === 'core/image') ? 'img' : 'video';
-    
+    if ( ! class_exists( 'WP_HTML_Tag_Processor' ) ) {
+        return $content;
+    }
+
+    $tags     = new WP_HTML_Tag_Processor( $content );
+    $tag_name = ( $block['blockName'] === 'core/image' ) ? 'img' : 'video';
+
     if ( $tags->next_tag( array( 'tag_name' => $tag_name ) ) ) {
-        
+
         // --- 1. 处理强制尺寸 ---
-        // 获取属性 (使用通用变量名 edgeoneWidth / edgeoneHeight)
-        $w = isset($block['attrs']['edgeoneWidth']) ? trim($block['attrs']['edgeoneWidth']) : '';
-        $h = isset($block['attrs']['edgeoneHeight']) ? trim($block['attrs']['edgeoneHeight']) : '';
+        $w = isset( $block['attrs']['edgeoneWidth'] ) ? trim( $block['attrs']['edgeoneWidth'] ) : '';
+        $h = isset( $block['attrs']['edgeoneHeight'] ) ? trim( $block['attrs']['edgeoneHeight'] ) : '';
 
         if ( ! empty( $w ) || ! empty( $h ) ) {
             $style_parts = array();
-            
-            // 宽度处理
+
             if ( ! empty( $w ) ) {
-                $tags->set_attribute( 'width', $w ); 
-                $w_css = is_numeric( $w ) ? $w . 'px' : $w;
+                $tags->set_attribute( 'width', $w );
+                $w_css         = is_numeric( $w ) ? $w . 'px' : $w;
                 $style_parts[] = "width: {$w_css}";
             }
 
-            // 高度处理
             if ( ! empty( $h ) ) {
                 $tags->set_attribute( 'height', $h );
-                $h_css = is_numeric( $h ) ? $h . 'px' : $h;
+                $h_css         = is_numeric( $h ) ? $h . 'px' : $h;
                 $style_parts[] = "height: {$h_css}";
             }
 
-            // 写入内联 Style
             if ( ! empty( $style_parts ) ) {
-                // 注意：这里会覆盖标签原有的 style 属性。
-                // 如果图片本身有旋转等其他 style，可能会丢失。但通常 core/image 依赖 class 控制样式。
-                // 强制覆盖是解决“无效”最直接的方法。
-                $new_style = implode( '; ', $style_parts ) . ';';
-                $tags->set_attribute( 'style', $new_style );
+                $existing_style = $tags->get_attribute( 'style' );
+                $tags->set_attribute( 'style', edgeone_merge_style( $existing_style, $style_parts, ! empty( $w ), ! empty( $h ) ) );
             }
         }
 
         // --- 2. 处理鉴权 ---
         if ( ! empty( $block['attrs']['edgeoneAuth'] ) ) {
-            $src = $tags->get_attribute( 'src' );
-            if ( $src ) {
-                $tags->set_attribute( 'src', edgeone_sign_url( $src ) );
+            $cfg = edgeone_get_settings();
+            if ( ! empty( $cfg['secret'] ) ) {
+                $is_static_context = is_admin() || is_feed() || ( defined( 'REST_REQUEST' ) && REST_REQUEST );
+
+                if ( $is_static_context ) {
+                    $src = $tags->get_attribute( 'src' );
+                    if ( $src ) {
+                        $tags->set_attribute( 'src', edgeone_sign_url( $src, $cfg['secret'], $cfg['param'], $cfg['allowed_domains'] ) );
+                    }
+                    $srcset = $tags->get_attribute( 'srcset' );
+                    if ( $srcset ) {
+                        $tags->set_attribute( 'srcset', edgeone_sign_srcset_string( $srcset, $cfg ) );
+                    }
+                    if ( $tag_name === 'video' ) {
+                        $poster = $tags->get_attribute( 'poster' );
+                        if ( $poster ) {
+                            $tags->set_attribute( 'poster', edgeone_sign_url( $poster, $cfg['secret'], $cfg['param'], $cfg['allowed_domains'] ) );
+                        }
+                        while ( $tags->next_tag( array( 'tag_name' => 'source' ) ) ) {
+                            $source_src = $tags->get_attribute( 'src' );
+                            if ( $source_src ) {
+                                $tags->set_attribute( 'src', edgeone_sign_url( $source_src, $cfg['secret'], $cfg['param'], $cfg['allowed_domains'] ) );
+                            }
+                        }
+                    }
+                } else {
+                    global $edgeone_has_auth_blocks;
+                    $transformed = false;
+
+                    $src = $tags->get_attribute( 'src' );
+                    if ( $src && edgeone_should_sign_url( $src, $cfg['allowed_domains'] ) ) {
+                        $tags->set_attribute( 'data-eo-src', $src );
+                        $tags->set_attribute( 'data-eo-sig', edgeone_make_ticket( $src, $cfg['secret'] ) );
+                        $tags->remove_attribute( 'src' );
+                        $transformed = true;
+                    }
+
+                    $srcset = $tags->get_attribute( 'srcset' );
+                    if ( $srcset ) {
+                        $entries   = edgeone_parse_srcset_entries( $srcset );
+                        $payload   = array();
+                        $has_match = false;
+                        foreach ( $entries as $entry ) {
+                            $u = $entry['url'];
+                            if ( edgeone_should_sign_url( $u, $cfg['allowed_domains'] ) ) {
+                                $has_match = true;
+                                $payload[] = array(
+                                    'u' => $u,
+                                    's' => edgeone_make_ticket( $u, $cfg['secret'] ),
+                                    'd' => $entry['descriptor'],
+                                );
+                            } else {
+                                $payload[] = array(
+                                    'u' => $u,
+                                    's' => '',
+                                    'd' => $entry['descriptor'],
+                                );
+                            }
+                        }
+                        if ( $has_match ) {
+                            $tags->set_attribute( 'data-eo-srcset', wp_json_encode( $payload ) );
+                            $tags->remove_attribute( 'srcset' );
+                            $transformed = true;
+                        }
+                    }
+
+                    if ( $tag_name === 'video' ) {
+                        if ( $tags->get_attribute( 'preload' ) === null ) {
+                            $tags->set_attribute( 'preload', 'metadata' );
+                        }
+                        $poster = $tags->get_attribute( 'poster' );
+                        if ( $poster && edgeone_should_sign_url( $poster, $cfg['allowed_domains'] ) ) {
+                            $tags->set_attribute( 'data-eo-poster', $poster );
+                            $tags->set_attribute( 'data-eo-poster-sig', edgeone_make_ticket( $poster, $cfg['secret'] ) );
+                            $tags->remove_attribute( 'poster' );
+                            $transformed = true;
+                        }
+                        while ( $tags->next_tag( array( 'tag_name' => 'source' ) ) ) {
+                            $source_src = $tags->get_attribute( 'src' );
+                            if ( $source_src && edgeone_should_sign_url( $source_src, $cfg['allowed_domains'] ) ) {
+                                $tags->set_attribute( 'data-eo-src', $source_src );
+                                $tags->set_attribute( 'data-eo-sig', edgeone_make_ticket( $source_src, $cfg['secret'] ) );
+                                $tags->remove_attribute( 'src' );
+                                $transformed = true;
+                            }
+                        }
+                    }
+
+                    if ( $transformed ) {
+                        $edgeone_has_auth_blocks = true;
+                    }
+                }
             }
         }
 
@@ -217,3 +245,93 @@ function edgeone_render_filter( $content, $block ) {
     return $content;
 }
 add_filter( 'render_block', 'edgeone_render_filter', 10, 2 );
+
+// =================================================================
+// 4. 批量实时签发接口 & 前端按需加载脚本 (兼容 WP Super Cache 等页面缓存)
+// =================================================================
+
+add_action( 'wp_ajax_edgeone_sign_urls', 'edgeone_ajax_sign_urls' );
+add_action( 'wp_ajax_nopriv_edgeone_sign_urls', 'edgeone_ajax_sign_urls' );
+function edgeone_ajax_sign_urls() {
+    nocache_headers();
+    if ( ! headers_sent() ) {
+        header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0' );
+    }
+
+    $items_raw = isset( $_POST['items'] ) ? wp_unslash( (string) $_POST['items'] ) : '';
+    if ( $items_raw === '' ) {
+        wp_send_json_error( array( 'message' => 'Missing items' ), 400 );
+    }
+
+    $items = json_decode( $items_raw, true );
+    if ( ! is_array( $items ) ) {
+        wp_send_json_error( array( 'message' => 'Invalid items' ), 400 );
+    }
+
+    $cfg = edgeone_get_settings();
+    if ( empty( $cfg['secret'] ) ) {
+        wp_send_json_error( array( 'message' => 'Secret key not configured' ), 400 );
+    }
+
+    $result_map = array();
+    $count      = 0;
+    foreach ( $items as $item ) {
+        if ( $count >= 100 ) {
+            break;
+        }
+        if ( ! is_array( $item ) || empty( $item['u'] ) || empty( $item['s'] ) ) {
+            continue;
+        }
+        $raw_url = (string) $item['u'];
+        $sig     = (string) $item['s'];
+        if ( isset( $result_map[ $raw_url ] ) ) {
+            continue;
+        }
+        if ( ! edgeone_verify_ticket( $raw_url, $sig, $cfg['secret'] ) ) {
+            continue;
+        }
+        $result_map[ $raw_url ] = edgeone_sign_url( $raw_url, $cfg['secret'], $cfg['param'], $cfg['allowed_domains'] );
+        $count++;
+    }
+
+    wp_send_json_success( array(
+        'map'         => $result_map,
+        'ttl'         => $cfg['ttl'],
+        'server_time' => time(),
+    ) );
+}
+
+add_action( 'wp_footer', 'edgeone_enqueue_frontend_assets', 19 );
+function edgeone_enqueue_frontend_assets() {
+    global $edgeone_has_auth_blocks;
+    if ( empty( $edgeone_has_auth_blocks ) ) {
+        return;
+    }
+
+    $cfg = edgeone_get_settings();
+    wp_enqueue_script(
+        'edgeone-frontend',
+        plugins_url( 'frontend.js', __FILE__ ),
+        array(),
+        EDGEONE_AUTH_VERSION,
+        true
+    );
+    wp_localize_script(
+        'edgeone-frontend',
+        'edgeoneAuthConfig',
+        array(
+            'ajaxUrl' => admin_url( 'admin-ajax.php' ),
+            'ttl'     => $cfg['ttl'],
+        )
+    );
+}
+
+add_filter( 'script_loader_tag', 'edgeone_defer_frontend_script', 10, 3 );
+function edgeone_defer_frontend_script( $tag, $handle, $src ) {
+    if ( $handle === 'edgeone-frontend' && ! is_admin() ) {
+        if ( strpos( $tag, ' defer' ) === false && strpos( $tag, ' async' ) === false ) {
+            $tag = str_replace( ' src=', ' defer data-no-instant src=', $tag );
+        }
+    }
+    return $tag;
+}
